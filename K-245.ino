@@ -1,7 +1,22 @@
-// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 統合スケッチ
+// XIAO RP2040: ESC制御 + RPM計測 + ロック検知 + 簡易RPMフィードバック 統合スケッチ
 // 操作仕様: 案3（安全最優先型：長押し1.0秒ON / 短押し速度ループ / 長押し0.8秒即OFF）
 // モーター: 2204 / 260KV, DC12V-1A
 // センサ  : LBR-127HLD（受光側 3.3V-6kΩ-P分岐、テープ通過でLOW）
+//
+// ---------- 変更履歴 ----------
+// [v2] ガード付き簡易フィードバック制御（フィードフォワード＋緩やかなRPM補正）を追加
+//   1. 各モードの目標回転数を追加（弱: 1500 / 中: 2500 / 強: 3000 rpm）
+//      ※全開付近(約3160rpm)に対する制御マージンを確保するため、強は3000rpmに設定
+//   2. モード切替時・停止時は補正値(rpmTrimUs)を0にリセットし、加減速中はフィードバックを停止
+//   3. 安定後(SPINUP_GRACE_MS経過 かつ 目標パルス到達後)のみ、REPORT_MS(500ms)周期で補正を実施
+//   4. 不感帯(±25rpm)および2段階の微調整ステップ(±1us / 誤差大時±2us)でハンチングを抑制
+//   5. 補正値に上限(±80us)と出力上下限(1180〜2000us)のクランプ、アンチワインドアップを追加
+//      ※負荷増大時は上限で頭打ちとなり、既存のロック検知がそのまま正常に機能
+//   6. 既存のボタン操作・スムージング・LED表示・ロック検知ロジックは変更なし
+// [v2.1] 強モードの基準パルス幅を調整 (PULSE_HIGH: 2000 → 1900 us) & PULSE_MAX(2000us)を分離
+//   ※2000us基準では一部個体(Bモーター)が補正下限(1920us)に張り付き目標3000rpmへ
+//     下がりきらなかったため、上下に補正余裕を持たせる目的で変更
+//   ※出力の物理上限クランプはPULSE_MAX(2000us)で維持し、強モードでも上側へ補正可能に修正
 
 #include "Servo.h"
 
@@ -18,12 +33,24 @@ const int LED_GREEN_PIN = 7;  // GPIO7  (D5) ➔ 緑LED
 // ---------- LED明るさ設定 ----------
 const uint8_t LED_BRIGHTNESS = 64;  // 最大輝度 (0:消灯 〜 255:最大)
 
-// ---------- ESC パルス幅 (us) ----------
+// ---------- ESC パルス幅 (us) [基準値 / フィードフォワード] ----------
 const int PULSE_OFF = 1000;
 const int PULSE_START_MIN = 1180;  // 始動時に一気に飛ばす最小パルス幅（不感帯スキップ）
 const int PULSE_LOW = 1263;
 const int PULSE_MED = 1630;
-const int PULSE_HIGH = 2000;
+const int PULSE_HIGH = 1900;
+const int PULSE_MAX = 2000;  // ESC出力の物理上限
+
+// ---------- 目標回転数 (rpm) & 簡易フィードバック設定 ----------
+const float TARGET_RPM_LOW = 1500.0f;
+const float TARGET_RPM_MED = 2500.0f;
+const float TARGET_RPM_HIGH = 3000.0f;
+
+const float RPM_DEADBAND = 25.0f;   // 許容誤差(±rpm)：この範囲内なら補正しない
+const float RPM_ERR_LARGE = 80.0f;  // 大きい誤差のしきい値(rpm)
+const int FB_STEP_SMALL_US = 1;     // 通常時の1回あたり補正量(us)
+const int FB_STEP_LARGE_US = 2;     // 誤差大時の1回あたり補正量(us)
+const int FB_MAX_TRIM_US = 80;      // 基準パルス幅に対する補正上限(±us)
 
 // ---------- スムージング（加減速）設定 ----------
 const uint32_t RAMP_INTERVAL_MS = 20;  // ESC更新周期 (20ms = 50Hz)
@@ -37,10 +64,10 @@ const uint32_t LONG_PRESS_OFF_MS = 800;  // 運転中：停止に必要な長押
 
 // ---------- 計測・検知パラメータ ----------
 const uint32_t MIN_PULSE_US = 2000;     // これより短い間隔のパルスは無視（チャタリング対策）
-const uint32_t SPINUP_GRACE_MS = 2000;  // 始動直後のロック検知猶予時間
+const uint32_t SPINUP_GRACE_MS = 2000;  // 始動・切替直後のロック検知＆補正待機時間
 const uint32_t RUN_STALL_MS = 250;      // 回転中、この時間パルスが来なければロック
 const uint32_t MAX_PERIOD_US = 150000;  // 1回転が150ms超（約400RPM未満）ならロック
-const uint32_t REPORT_MS = 500;         // RPM算出・表示の周期
+const uint32_t REPORT_MS = 500;         // RPM算出・フィードバック更新の周期
 
 Servo esc;
 
@@ -60,6 +87,7 @@ bool longPressHandled = false;  // 長押し確定後の離し誤爆防止フラ
 // ESCパルス管理
 int currentPulse = PULSE_OFF;
 int targetPulse = PULSE_OFF;
+int rpmTrimUs = 0;  // 基準パルス幅からのフィードバック補正値(us)
 uint32_t lastRampMs = 0;
 
 // ISRで更新する変数
@@ -82,6 +110,25 @@ void setColor(byte r, byte g, byte b) {
   analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
   analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.5) / 255);
   analogWrite(LED_BLUE_PIN, (b * LED_BRIGHTNESS) / 255);
+}
+
+// ---------- モード別の基準パルス幅 / 目標RPM ----------
+int getBasePulse(int state) {
+  switch (state) {
+    case 1: return PULSE_LOW;
+    case 2: return PULSE_MED;
+    case 3: return PULSE_HIGH;
+    default: return PULSE_OFF;
+  }
+}
+
+float getTargetRpm(int state) {
+  switch (state) {
+    case 1: return TARGET_RPM_LOW;
+    case 2: return TARGET_RPM_MED;
+    case 3: return TARGET_RPM_HIGH;
+    default: return 0.0f;
+  }
 }
 
 // ---------- センサ割り込み ----------
@@ -113,6 +160,39 @@ void updateRpm() {
   }
 }
 
+// ---------- ガード付き簡易RPMフィードバック ----------
+void updateRpmFeedback(uint32_t now) {
+  if (stepState == 0 || stallLatched) return;
+  // 始動・モード切替直後の過渡期は補正しない
+  if (now - stateChangedMs < SPINUP_GRACE_MS) return;
+  // スムージング（加減速）中は補正しない
+  if (currentPulse != targetPulse) return;
+  // 回転パルス未取得時は補正しない
+  if (rpm <= 0.0f) return;
+
+  float targetRpm = getTargetRpm(stepState);
+  float err = targetRpm - rpm;
+  if (err >= -RPM_DEADBAND && err <= RPM_DEADBAND) return;
+
+  float absErr = (err < 0.0f) ? -err : err;
+  int step = (absErr >= RPM_ERR_LARGE) ? FB_STEP_LARGE_US : FB_STEP_SMALL_US;
+
+  if (err > 0.0f) {
+    rpmTrimUs += step;
+  } else {
+    rpmTrimUs -= step;
+  }
+
+  // 基準値からの補正幅をクランプ
+  rpmTrimUs = constrain(rpmTrimUs, -FB_MAX_TRIM_US, FB_MAX_TRIM_US);
+
+  // 物理的な出力範囲内に収め、張り付き時は補正値を逆算してアンチワインドアップ
+  int basePulse = getBasePulse(stepState);
+  int newTarget = constrain(basePulse + rpmTrimUs, PULSE_START_MIN, PULSE_MAX);
+  rpmTrimUs = newTarget - basePulse;
+  targetPulse = newTarget;
+}
+
 // ---------- ロック判定 ----------
 bool isStalled() {
   if (stepState == 0) return false;
@@ -128,12 +208,8 @@ bool isStalled() {
 
 // ---------- 目標パルス幅の設定 ----------
 void applyStateChange(bool immediate = false) {
-  switch (stepState) {
-    case 0: targetPulse = PULSE_OFF; break;
-    case 1: targetPulse = PULSE_LOW; break;
-    case 2: targetPulse = PULSE_MED; break;
-    case 3: targetPulse = PULSE_HIGH; break;
-  }
+  rpmTrimUs = 0;  // 切替時は前のモードの補正値を持ち越さない
+  targetPulse = getBasePulse(stepState);
   stateChangedMs = millis();
 
   if (immediate) {
@@ -268,10 +344,11 @@ void loop() {
   // --- ESC出力のスムージング更新 ---
   updateEscRamp(now);
 
-  // --- RPM算出・表示 ---
+  // --- RPM算出 & 簡易フィードバック更新 ---
   if (now - lastReportMs >= REPORT_MS) {
     lastReportMs = now;
     updateRpm();
+    updateRpmFeedback(now);
   }
 
   // --- LEDアニメーション ---
