@@ -108,7 +108,7 @@ void setColor(byte r, byte g, byte b) {
   lastColor = c;
 
   analogWrite(LED_RED_PIN, (r * LED_BRIGHTNESS) / 255);
-  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.5) / 255);
+  analogWrite(LED_GREEN_PIN, (g * LED_BRIGHTNESS * 0.3) / 255);
   analogWrite(LED_BLUE_PIN, (b * LED_BRIGHTNESS) / 255);
 }
 
@@ -358,7 +358,7 @@ void loop() {
     else setColor(0, 0, 0);
   } else if (isPressing && !longPressHandled) {
     // 長押し受付中フィードバック（白点灯で操作中を通知）
-    setColor(255, 255, 255);
+    setColor(0, 255, 255);
   } else {
     switch (stepState) {
       case 0:
